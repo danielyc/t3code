@@ -255,10 +255,8 @@ export interface ThreadDetailsKeepWarmInput {
 /** Whether T3 Code pings this idle Claude thread just before its prompt cache expires. */
 export function ThreadDetailsKeepWarm({
   keepWarm,
-  separated,
 }: {
   readonly keepWarm: ThreadDetailsKeepWarmInput;
-  readonly separated: boolean;
 }) {
   const gt = useGT();
   return (
@@ -266,7 +264,6 @@ export function ThreadDetailsKeepWarm({
       headingId="thread-details-keep-warm-heading"
       title={gt("Keep context warm")}
       showHeading={false}
-      separated={separated}
     >
       <div className="flex flex-col text-xs">
         <Tooltip>
