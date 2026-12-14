@@ -1,8 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadProjection,
   NodeId,
   ProjectId,
@@ -16,15 +16,20 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
-import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as EventSink from "./EventSink.ts";
 import { keepWarmPingAt } from "./KeepWarm.ts";
 import * as KeepWarmService from "./KeepWarmService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 
 const NOW_MS = Date.parse("2026-11-05T12:00:00.000Z");
 const MINUTE_MS = 60_000;
@@ -192,6 +197,126 @@ describe("keepWarmPingAt", () => {
   });
 });
 
+function seedEvents(data: ReturnType<typeof projection>): Array<OrchestrationV2DomainEvent> {
+  const occurredAt = at();
+  return [
+    {
+      id: EventId.make("seed:thread"),
+      type: "thread.created",
+      threadId,
+      occurredAt,
+      payload: data.thread,
+    },
+    {
+      id: EventId.make("seed:provider-thread"),
+      type: "provider-thread.updated",
+      threadId,
+      occurredAt,
+      payload: data.providerThreads[0]!,
+    },
+    {
+      id: EventId.make("seed:run"),
+      type: "run.created",
+      threadId,
+      runId,
+      occurredAt,
+      payload: data.runs[0]!,
+    },
+    {
+      id: EventId.make("seed:turn"),
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt,
+      payload: data.providerTurns[0]!,
+    },
+  ];
+}
+
+function makeKeepWarmRuntime(input: {
+  readonly settings: Partial<Parameters<typeof ServerSettings.layerTest>[0]>;
+  readonly onScan: () => void;
+  readonly onHistoryRead: () => void;
+  readonly onDispatch: (commandId: string) => void;
+}) {
+  const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+    { name: "keep-warm" },
+    ProviderAdapterRegistry.layerFromAdapters([]),
+    {
+      databaseLayer: SqlitePersistence.layerMemory,
+      runEffectWorker: false,
+      settings: input.settings,
+    },
+  );
+  const layerProjectionStore = Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      return ProjectionStore.ProjectionStoreV2.of({
+        ...store,
+        listActiveShellIndex: (...args) =>
+          store.listActiveShellIndex(...args).pipe(Effect.tap(() => Effect.sync(input.onScan))),
+        getThreadRecords: (targetThreadId, fields, options) =>
+          store
+            .getThreadRecords(targetThreadId, fields, options)
+            .pipe(Effect.tap(() => Effect.sync(input.onHistoryRead))),
+      });
+    }),
+  ).pipe(Layer.provide(baseRuntime));
+  const layerOrchestrator = Layer.effect(
+    Orchestrator.OrchestratorV2,
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      return Orchestrator.OrchestratorV2.of({
+        ...orchestrator,
+        dispatch: (command) =>
+          Effect.sync(() => {
+            input.onDispatch(command.commandId);
+            return { sequence: 1, storedEvents: [] };
+          }),
+      });
+    }),
+  ).pipe(Layer.provide(baseRuntime));
+  return Layer.mergeAll(
+    baseRuntime,
+    ServerSettings.layerTest(input.settings),
+    layerProjectionStore,
+    layerOrchestrator,
+  );
+}
+
+const makeSignals = Effect.gen(function* () {
+  const dispatched: Array<string> = [];
+  const scanned = yield* Deferred.make<void>();
+  const armed = yield* Deferred.make<void>();
+  const done = yield* Deferred.make<void>();
+  const tracer = Tracer.make({
+    span(options) {
+      const span = new Tracer.NativeSpan(options);
+      const end = span.end.bind(span);
+      span.end = (endTime, exit) => {
+        end(endTime, exit);
+        // A newer event interrupts the timer it replaces.
+        if (span.name === "KeepWarmService.pingWhenDue" && Exit.isSuccess(exit)) {
+          Deferred.doneUnsafe(done, Effect.void);
+        }
+      };
+      return span;
+    },
+  });
+  return {
+    dispatched,
+    scanned,
+    armed,
+    done,
+    tracer,
+    hooks: {
+      onScan: () => Deferred.doneUnsafe(scanned, Effect.void),
+      onHistoryRead: () => Deferred.doneUnsafe(armed, Effect.void),
+      onDispatch: (commandId: string) => dispatched.push(commandId),
+    },
+  };
+});
+
 describe("KeepWarmService", () => {
   it.effect.each([
     { name: "a thread turned on", override: true, instanceDefault: false, pings: 1 },
@@ -201,57 +326,50 @@ describe("KeepWarmService", () => {
   ] as const)("pings for $name", (test) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
-      let data = projection();
-      data = { ...data, thread: { ...data.thread, keepContextWarm: test.override } };
-      const dispatched: Array<string> = [];
-      const streamDone = yield* Deferred.make<void>();
-      const completed = (id: RunId) => ({
-        id: EventId.make(`completed-${id}`),
-        type: "run.updated" as const,
-        threadId,
-        runId: id,
-        occurredAt: at(),
-        payload: { ...data.runs[0]!, id },
-      });
-      const dependencies = Layer.mergeAll(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          streamDomainEvents: Stream.make(completed(runId)).pipe(
-            Stream.ensuring(Deferred.succeed(streamDone, undefined)),
-          ),
-          dispatch: (command) =>
-            Effect.sync(() => {
-              dispatched.push(command.commandId);
-              return { sequence: 1, storedEvents: [] };
-            }),
-        }),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getThread: () => Effect.succeed(data.thread),
-          getThreadRecords: () => Effect.succeed(data),
-          listActiveShellIndex: () => Effect.succeed([]),
-        }),
-        Layer.mock(ServerSettings.ServerSettingsService)({
-          getSettings: Effect.succeed({
-            ...DEFAULT_SERVER_SETTINGS,
-            providerInstances: {
-              [instanceId]: {
-                driver: ProviderDriverKind.make("claudeAgent"),
-                enabled: true,
-                config: { keepContextWarm: test.instanceDefault },
-              },
+      const base = projection();
+      const data = { ...base, thread: { ...base.thread, keepContextWarm: test.override } };
+      const signals = yield* makeSignals;
+      const runtimeLayer = makeKeepWarmRuntime({
+        settings: {
+          providerInstances: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              enabled: true,
+              config: { keepContextWarm: test.instanceDefault },
             },
-          }),
-          streamChanges: Stream.empty,
-        }),
-      );
+          },
+        },
+        ...signals.hooks,
+      });
       yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
         const service = yield* KeepWarmService.make;
         yield* service.start();
-        yield* Deferred.await(streamDone);
-        yield* TestClock.adjust(3 * MINUTE_MS);
-        expect(dispatched).toEqual([]);
-        yield* TestClock.adjust(MINUTE_MS);
-      }).pipe(Effect.provide(dependencies));
-      expect(dispatched).toEqual(test.pings === 1 ? ["server:keep-warm:warm-thread:run-1"] : []);
+        yield* Deferred.await(signals.scanned);
+        yield* sink.write({
+          events: [
+            ...seedEvents(data),
+            {
+              id: EventId.make("completed"),
+              type: "run.updated",
+              threadId,
+              runId,
+              occurredAt: at(),
+              payload: data.runs[0]!,
+            },
+          ],
+        });
+        if (test.pings === 1) {
+          yield* Deferred.await(signals.armed);
+          yield* TestClock.adjust(3 * MINUTE_MS);
+          expect(signals.dispatched).toEqual([]);
+          yield* TestClock.adjust(MINUTE_MS);
+        }
+        yield* Deferred.await(signals.done);
+      }).pipe(Effect.provide(runtimeLayer), Effect.withTracer(signals.tracer));
+      expect(signals.dispatched).toEqual(
+        test.pings === 1 ? ["server:keep-warm:warm-thread:run-1"] : [],
+      );
     }),
   );
 
@@ -260,49 +378,18 @@ describe("KeepWarmService", () => {
       yield* TestClock.setTime(NOW_MS);
       const base = projection();
       const data = { ...base, thread: { ...base.thread, keepContextWarm: true } };
-      const dispatched: Array<string> = [];
-      const scanned = yield* Deferred.make<void>();
-      const dependencies = Layer.mergeAll(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          streamDomainEvents: Stream.never,
-          dispatch: (command) =>
-            Effect.sync(() => {
-              dispatched.push(command.commandId);
-              return { sequence: 1, storedEvents: [] };
-            }),
-        }),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getThread: () => Effect.succeed(data.thread),
-          getThreadRecords: () => Effect.succeed(data),
-          listActiveShellIndex: () =>
-            Deferred.succeed(scanned, undefined).pipe(
-              Effect.as([
-                {
-                  id: threadId,
-                  projectId: data.thread.projectId,
-                  lineage: data.thread.lineage,
-                  settledOverride: null,
-                  settledAt: null,
-                  pinnedAt: null,
-                  snoozedUntil: null,
-                  mayBeLive: false,
-                  hasRemoteTasks: false,
-                },
-              ]),
-            ),
-        }),
-        Layer.mock(ServerSettings.ServerSettingsService)({
-          getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
-          streamChanges: Stream.empty,
-        }),
-      );
+      const signals = yield* makeSignals;
+      const runtimeLayer = makeKeepWarmRuntime({ settings: {}, ...signals.hooks });
       yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.write({ events: seedEvents(data) });
         const service = yield* KeepWarmService.make;
         yield* service.start();
-        yield* Deferred.await(scanned);
+        yield* Deferred.await(signals.armed);
         yield* TestClock.adjust(4 * MINUTE_MS);
-      }).pipe(Effect.provide(dependencies));
-      expect(dispatched).toEqual(["server:keep-warm:warm-thread:run-1"]);
+        yield* Deferred.await(signals.done);
+      }).pipe(Effect.provide(runtimeLayer), Effect.withTracer(signals.tracer));
+      expect(signals.dispatched).toEqual(["server:keep-warm:warm-thread:run-1"]);
     }),
   );
 });
