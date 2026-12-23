@@ -20,13 +20,13 @@ on:
         default: false
         type: boolean
       mac_arm64_runner:
-        description: "Runner for macOS arm64. macos-15-intel cross-builds it while Apple silicon runners have no capacity, without the prepared server compile cache."
+        description: "Runner for macOS arm64. macos-15-intel cross-builds it, because Apple silicon runners often have no capacity. macos-15 also prepares the server compile cache."
         required: false
-        default: macos-15
+        default: macos-15-intel
         type: choice
         options:
-          - macos-15
           - macos-15-intel
+          - macos-15
 
 concurrency:
   group: patched-nightly
@@ -167,7 +167,7 @@ jobs:
       matrix:
         include:
           - label: macOS arm64
-            runner: ${{ inputs.mac_arm64_runner || 'macos-15' }}
+            runner: ${{ inputs.mac_arm64_runner || 'macos-15-intel' }}
             platform: mac
             target: dmg
             arch: arm64
