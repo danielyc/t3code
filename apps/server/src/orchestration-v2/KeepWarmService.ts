@@ -1,16 +1,15 @@
+import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
   isListedThreadLineage,
   KEEP_WARM_TEXT,
-  MessageId,
-  ProviderInstanceId,
+  type OrchestrationV2DomainEvent,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
   resolveKeepContextWarm,
   resolveProjectProviderInstanceEnabled,
-  type OrchestrationV2DomainEvent,
-  type RunId,
   type ServerSettings,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
